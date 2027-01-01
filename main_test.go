@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -138,6 +139,69 @@ func checkConcurrencyLimit(t *testing.T, limit int) {
 		}
 	case <-ctx.Done():
 		t.Fatal("la comprobación no terminó")
+	}
+}
+
+func TestCancelBatch(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	var pendingRequests atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(canceled)
+	})
+	mux.HandleFunc("/pending", func(w http.ResponseWriter, r *http.Request) {
+		pendingRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	guard, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(guard)
+	defer cancel()
+	input := fmt.Sprintf("%[1]s/ok\n%[1]s/slow\n%[1]s/pending\n", server.URL)
+	type outcome struct {
+		code   int
+		err    error
+		report string
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var output strings.Builder
+		code, err := run(ctx, server.Client(), 1, strings.NewReader(input), &output)
+		done <- outcome{code, err, strings.ReplaceAll(output.String(), server.URL, "")}
+	}()
+
+	select {
+	case <-started:
+		cancel()
+	case <-guard.Done():
+		t.Fatal("no comenzó la petición lenta")
+	}
+	select {
+	case <-canceled:
+	case <-guard.Done():
+		t.Fatal("el servidor no detectó la cancelación")
+	}
+	select {
+	case got := <-done:
+		want := "200\t/ok\ncancelado\t/slow\nsin comprobar\t/pending\n" +
+			"Total: 3 · Correctos: 1 · Fallidos: 0 · Cancelados: 1 · Sin comprobar: 1\n"
+		if got.code != 130 || !errors.Is(got.err, context.Canceled) || got.report != want {
+			t.Fatalf("código: %d, error: %v, informe: %q", got.code, got.err, got.report)
+		}
+	case <-guard.Done():
+		t.Fatal("el lote no terminó tras cancelar")
+	}
+	if got := pendingRequests.Load(); got != 0 {
+		t.Fatalf("el servidor recibió %d peticiones pendientes", got)
 	}
 }
 
