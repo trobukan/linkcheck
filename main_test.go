@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,6 +34,101 @@ func TestDemo(t *testing.T) {
 	want := "200\t/ok\n404\t/missing\n200\t/redirect\ntiempo agotado\t/slow\nTotal: 4 · Correctos: 2 · Fallidos: 2\n"
 	if code != 1 || err != nil || got != want {
 		t.Fatalf("código: %d, error: %v, informe: %q", code, err, got)
+	}
+}
+
+func TestConcurrencyLimit(t *testing.T) {
+	const limit = 4
+	total := limit + 1
+
+	type request struct {
+		path    string
+		active  int
+		release chan struct{}
+	}
+	started := make(chan request, total)
+	releaseAll := make(chan struct{})
+	var active atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := request{r.URL.Path, int(active.Add(1)), make(chan struct{})}
+		started <- current
+		select {
+		case <-current.release:
+		case <-releaseAll:
+		case <-r.Context().Done():
+		}
+		active.Add(-1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var input, output, want strings.Builder
+	for i := range total {
+		url := fmt.Sprintf("%s/%d", server.URL, i)
+		fmt.Fprintln(&input, url)
+		fmt.Fprintf(&want, "200\t%s\n", url)
+	}
+	fmt.Fprintf(&want, "Total: %d · Correctos: %d · Fallidos: 0\n", total, total)
+
+	done := make(chan error, 1)
+	go func() {
+		code, err := run(ctx, server.Client(), strings.NewReader(input.String()), &output)
+		if code != 0 || err != nil {
+			done <- fmt.Errorf("código: %d, error: %v", code, err)
+			return
+		}
+		done <- nil
+	}()
+
+	nextRequest := func() request {
+		t.Helper()
+		select {
+		case current := <-started:
+			return current
+		case <-ctx.Done():
+			t.Fatal("no llegó la petición esperada")
+			return request{}
+		}
+	}
+
+	peak := 0
+	var release chan struct{}
+	for range limit {
+		current := nextRequest()
+		peak = max(peak, current.active)
+		if current.path != "/0" {
+			release = current.release
+		}
+	}
+	if peak != limit {
+		t.Fatalf("máximo inicial: %d; esperado: %d", peak, limit)
+	}
+	select {
+	case current := <-started:
+		t.Fatalf("la petición %s comenzó antes de liberar un trabajador", current.path)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Dejar /0 bloqueada para que las respuestas terminen en otro orden.
+	close(release)
+	last := nextRequest()
+	if last.path != fmt.Sprintf("/%d", total-1) || last.active > limit {
+		t.Fatalf("última petición: %s; peticiones activas: %d", last.path, last.active)
+	}
+	close(releaseAll)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := output.String(); got != want.String() {
+			t.Fatalf("informe: %q; esperado: %q", got, want.String())
+		}
+	case <-ctx.Done():
+		t.Fatal("la comprobación no terminó")
 	}
 }
 
