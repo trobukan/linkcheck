@@ -1,0 +1,105 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+type result struct {
+	status int
+	err    error
+}
+
+func check(ctx context.Context, client *http.Client, url string) result {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return result{err: err}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return result{err: err}
+	}
+	resp.Body.Close()
+	return result{status: resp.StatusCode}
+}
+
+func run(ctx context.Context, client *http.Client, input io.Reader, out io.Writer) (int, error) {
+	var urls []string
+	scanner := bufio.NewScanner(input)
+	for scanner.Scan() {
+		if url := strings.TrimSpace(scanner.Text()); url != "" {
+			urls = append(urls, url)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 2, fmt.Errorf("leer enlaces: %w", err)
+	}
+	if len(urls) == 0 {
+		return 2, errors.New("la lista de enlaces está vacía")
+	}
+
+	results := make([]result, len(urls))
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(4, len(urls)) {
+		workers.Go(func() {
+			for i := range jobs {
+				results[i] = check(ctx, client, urls[i])
+			}
+		})
+	}
+	for i := range urls {
+		jobs <- i
+	}
+	close(jobs)
+	workers.Wait()
+
+	failed := 0
+	for i, r := range results {
+		label := fmt.Sprint(r.status)
+		switch {
+		case errors.Is(r.err, context.DeadlineExceeded):
+			label = "tiempo agotado"
+		case r.err != nil:
+			label = r.err.Error()
+		}
+		if r.status < 200 || r.status >= 300 {
+			failed++
+		}
+		fmt.Fprintf(out, "%s\t%s\n", label, urls[i])
+	}
+	fmt.Fprintf(out, "Total: %d · Correctos: %d · Fallidos: %d\n", len(urls), len(urls)-failed, failed)
+	if failed > 0 {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func main() {
+	timeout := flag.Duration("timeout", 5*time.Second, "tiempo máximo por enlace")
+	flag.Parse()
+	if flag.NArg() != 1 || *timeout <= 0 {
+		fmt.Fprintln(os.Stderr, "uso: linkcheck [-timeout 5s] urls.txt")
+		os.Exit(2)
+	}
+	file, err := os.Open(flag.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	code, err := run(context.Background(), &http.Client{Timeout: *timeout}, file, os.Stdout)
+	file.Close()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+	os.Exit(code)
+}
