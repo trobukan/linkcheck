@@ -50,6 +50,10 @@ func run(ctx context.Context, client *http.Client, concurrency int, input io.Rea
 		return 2, errors.New("la lista de enlaces está vacía")
 	}
 
+	return checkLinks(ctx, client, concurrency, urls, out)
+}
+
+func checkLinks(ctx context.Context, client *http.Client, concurrency int, urls []string, out io.Writer) (int, error) {
 	results := make([]result, len(urls))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
@@ -113,13 +117,14 @@ dispatch:
 func main() {
 	concurrency := flag.Int("concurrency", defaultConcurrency, "máximo de peticiones simultáneas")
 	timeout := flag.Duration("timeout", 5*time.Second, "tiempo máximo por enlace")
+	markdown := flag.Bool("markdown", false, "extraer enlaces de un archivo Markdown")
 	flag.Parse()
 	if *concurrency <= 0 {
 		fmt.Fprintln(os.Stderr, "concurrency debe ser un entero positivo")
 		os.Exit(2)
 	}
 	if flag.NArg() != 1 || *timeout <= 0 {
-		fmt.Fprintln(os.Stderr, "uso: linkcheck [--concurrency 4] [-timeout 5s] urls.txt")
+		fmt.Fprintln(os.Stderr, "uso: linkcheck [--concurrency 4] [--timeout 5s] [--markdown] archivo")
 		os.Exit(2)
 	}
 	file, err := os.Open(flag.Arg(0))
@@ -128,7 +133,11 @@ func main() {
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	code, err := run(ctx, &http.Client{Timeout: *timeout}, *concurrency, file, os.Stdout)
+	runInput := run
+	if *markdown {
+		runInput = runMarkdown
+	}
+	code, err := runInput(ctx, &http.Client{Timeout: *timeout}, *concurrency, file, os.Stdout)
 	stop()
 	file.Close()
 	if err != nil {
