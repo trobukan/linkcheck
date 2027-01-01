@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
 	"time"
@@ -55,31 +56,54 @@ func run(ctx context.Context, client *http.Client, concurrency int, input io.Rea
 	for range min(concurrency, len(urls)) {
 		workers.Go(func() {
 			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
 				results[i] = check(ctx, client, urls[i])
 			}
 		})
 	}
+dispatch:
 	for i := range urls {
-		jobs <- i
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break dispatch
+		}
 	}
 	close(jobs)
 	workers.Wait()
 
-	failed := 0
+	interrupted := ctx.Err()
+	var passed, failed, canceled, pending int
 	for i, r := range results {
 		label := fmt.Sprint(r.status)
 		switch {
+		case r.status == 0 && r.err == nil:
+			label = "sin comprobar"
+			pending++
+		case interrupted != nil && errors.Is(r.err, context.Canceled):
+			label = "cancelado"
+			canceled++
 		case errors.Is(r.err, context.DeadlineExceeded):
 			label = "tiempo agotado"
+			failed++
 		case r.err != nil:
 			label = r.err.Error()
-		}
-		if r.status < 200 || r.status >= 300 {
+			failed++
+		case r.status >= 200 && r.status < 300:
+			passed++
+		default:
 			failed++
 		}
 		fmt.Fprintf(out, "%s\t%s\n", label, urls[i])
 	}
-	fmt.Fprintf(out, "Total: %d · Correctos: %d · Fallidos: %d\n", len(urls), len(urls)-failed, failed)
+	fmt.Fprintf(out, "Total: %d · Correctos: %d · Fallidos: %d", len(urls), passed, failed)
+	if interrupted != nil {
+		fmt.Fprintf(out, " · Cancelados: %d · Sin comprobar: %d\n", canceled, pending)
+		return 130, fmt.Errorf("comprobación interrumpida: %w", interrupted)
+	}
+	fmt.Fprintln(out)
 	if failed > 0 {
 		return 1, nil
 	}
@@ -103,7 +127,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	code, err := run(context.Background(), &http.Client{Timeout: *timeout}, *concurrency, file, os.Stdout)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code, err := run(ctx, &http.Client{Timeout: *timeout}, *concurrency, file, os.Stdout)
+	stop()
 	file.Close()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
