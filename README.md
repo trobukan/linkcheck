@@ -6,6 +6,8 @@ Linkcheck is a Go command-line tool that checks HTTP and HTTPS links from a text
 
 ## Quick start
 
+Linux binaries for amd64 and arm64 are available on the [Releases page](https://github.com/trobukan/linkcheck/releases). Each release includes `checksums.txt` for SHA-256 verification.
+
 Build from source with the Go version listed in [`go.mod`](go.mod).
 
 ```sh
@@ -62,3 +64,7 @@ go vet ./...
 go test -race ./...
 go build ./...
 ```
+
+## License
+
+[MIT](LICENSE)
