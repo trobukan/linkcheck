@@ -28,7 +28,7 @@ func TestDemo(t *testing.T) {
 	for _, path := range []string{"/ok", "/missing", "/redirect", "/slow"} {
 		input.WriteString(server.URL + path + "\n")
 	}
-	code, err := run(t.Context(), client, strings.NewReader(input.String()), &output)
+	code, err := run(t.Context(), client, defaultConcurrency, strings.NewReader(input.String()), &output)
 	got := strings.ReplaceAll(output.String(), server.URL, "")
 	t.Logf("\n%s", got)
 	want := "200\t/ok\n404\t/missing\n200\t/redirect\ntiempo agotado\t/slow\nTotal: 4 · Correctos: 2 · Fallidos: 2\n"
@@ -38,7 +38,16 @@ func TestDemo(t *testing.T) {
 }
 
 func TestConcurrencyLimit(t *testing.T) {
-	const limit = 4
+	t.Run("predeterminado", func(t *testing.T) {
+		checkConcurrencyLimit(t, defaultConcurrency)
+	})
+	t.Run("configurado", func(t *testing.T) {
+		checkConcurrencyLimit(t, 2)
+	})
+}
+
+func checkConcurrencyLimit(t *testing.T, limit int) {
+	t.Helper()
 	total := limit + 1
 
 	type request struct {
@@ -74,7 +83,7 @@ func TestConcurrencyLimit(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		code, err := run(ctx, server.Client(), strings.NewReader(input.String()), &output)
+		code, err := run(ctx, server.Client(), limit, strings.NewReader(input.String()), &output)
 		if code != 0 || err != nil {
 			done <- fmt.Errorf("código: %d, error: %v", code, err)
 			return
@@ -146,7 +155,7 @@ func TestInput(t *testing.T) {
 		{strings.Repeat(server.URL+"\n", 10), 0},
 	} {
 		var output strings.Builder
-		code, err := run(context.Background(), server.Client(), strings.NewReader(tc.input), &output)
+		code, err := run(context.Background(), server.Client(), defaultConcurrency, strings.NewReader(tc.input), &output)
 		if code != tc.code || (err != nil) != (tc.code == 2) {
 			t.Errorf("%q: código %d, error %v", tc.input, code, err)
 		}

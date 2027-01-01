@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const defaultConcurrency = 4
+
 type result struct {
 	status int
 	err    error
@@ -32,7 +34,7 @@ func check(ctx context.Context, client *http.Client, url string) result {
 	return result{status: resp.StatusCode}
 }
 
-func run(ctx context.Context, client *http.Client, input io.Reader, out io.Writer) (int, error) {
+func run(ctx context.Context, client *http.Client, concurrency int, input io.Reader, out io.Writer) (int, error) {
 	var urls []string
 	scanner := bufio.NewScanner(input)
 	for scanner.Scan() {
@@ -50,7 +52,7 @@ func run(ctx context.Context, client *http.Client, input io.Reader, out io.Write
 	results := make([]result, len(urls))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for range min(4, len(urls)) {
+	for range min(concurrency, len(urls)) {
 		workers.Go(func() {
 			for i := range jobs {
 				results[i] = check(ctx, client, urls[i])
@@ -85,10 +87,15 @@ func run(ctx context.Context, client *http.Client, input io.Reader, out io.Write
 }
 
 func main() {
+	concurrency := flag.Int("concurrency", defaultConcurrency, "máximo de peticiones simultáneas")
 	timeout := flag.Duration("timeout", 5*time.Second, "tiempo máximo por enlace")
 	flag.Parse()
+	if *concurrency <= 0 {
+		fmt.Fprintln(os.Stderr, "concurrency debe ser un entero positivo")
+		os.Exit(2)
+	}
 	if flag.NArg() != 1 || *timeout <= 0 {
-		fmt.Fprintln(os.Stderr, "uso: linkcheck [-timeout 5s] urls.txt")
+		fmt.Fprintln(os.Stderr, "uso: linkcheck [--concurrency 4] [-timeout 5s] urls.txt")
 		os.Exit(2)
 	}
 	file, err := os.Open(flag.Arg(0))
@@ -96,7 +103,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	code, err := run(context.Background(), &http.Client{Timeout: *timeout}, file, os.Stdout)
+	code, err := run(context.Background(), &http.Client{Timeout: *timeout}, *concurrency, file, os.Stdout)
 	file.Close()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
